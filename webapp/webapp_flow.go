@@ -109,7 +109,7 @@ func (flow *Flow) Wait(ctx context.Context, c httpClient, tokenURL string, opts 
 	code, err := flow.server.WaitForCode(ctx)
 	if err != nil {
 		// No redirect was received, so the server did not close itself.
-		_ = flow.server.Close()
+		flow.server.Stop()
 		return nil, err
 	}
 	if code.State != flow.state {
