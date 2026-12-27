@@ -192,6 +192,7 @@ func Wait(ctx context.Context, c httpClient, uri string, opts WaitOptions) (*api
 		makePoller = newPoller
 	}
 	_, poll := makePoller(ctx, baseCheckInterval, expiresIn)
+	defer poll.Cancel()
 
 	calculateTimeDriftRatioF := opts.calculateTimeDriftRatioF
 	if calculateTimeDriftRatioF == nil {
