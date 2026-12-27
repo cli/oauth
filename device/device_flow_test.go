@@ -702,6 +702,11 @@ func TestPollToken(t *testing.T) {
 				t.Errorf("PostForm() = %v, want %v", tt.args.http.calls, tt.posts)
 			}
 
+			_, poller := tt.args.opts.newPoller(context.Background(), 0, 0)
+			if !poller.(*fakePoller).canceled {
+				t.Error("expected the poller to be canceled")
+			}
+
 			if tt.assertFunc != nil {
 				tt.assertFunc(t, tt.args)
 			}
@@ -715,6 +720,7 @@ type fakePoller struct {
 	count            int
 	updatedIntervals []time.Duration
 	waitMultipliers  []float64
+	canceled         bool
 }
 
 func (p *fakePoller) GetInterval() time.Duration {
@@ -736,4 +742,5 @@ func (p *fakePoller) Wait(multiplier float64) error {
 }
 
 func (p *fakePoller) Cancel() {
+	p.canceled = true
 }
