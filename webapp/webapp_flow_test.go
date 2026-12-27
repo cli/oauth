@@ -1,13 +1,16 @@
 package webapp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestFlow_BrowserURL(t *testing.T) {
@@ -169,5 +172,106 @@ func TestFlow_AccessToken(t *testing.T) {
 
 	if token.Token != "ATOKEN" {
 		t.Errorf("Token = %q", token.Token)
+	}
+}
+
+func TestFlow_Wait_contextCanceled(t *testing.T) {
+	flow, err := InitFlow()
+	if err != nil {
+		t.Fatalf("InitFlow() error: %v", err)
+	}
+
+	serverDone := make(chan struct{})
+	go func() {
+		_ = flow.StartServer(nil)
+		close(serverDone)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	token, err := flow.Wait(ctx, http.DefaultClient, "https://github.com/access_token", WaitOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait() error = %v, want %v", err, context.Canceled)
+	}
+	if token != nil {
+		t.Errorf("Wait() = %v, want nil", token)
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		_ = flow.server.Close()
+		t.Fatal("the server is still running after Wait() returned")
+	}
+}
+
+func TestFlow_Wait_afterCancel(t *testing.T) {
+	flow, err := InitFlow()
+	if err != nil {
+		t.Fatalf("InitFlow() error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitErrs := make(chan error, 2)
+	wait := func(ctx context.Context) {
+		_, err := flow.Wait(ctx, http.DefaultClient, "https://github.com/access_token", WaitOptions{})
+		waitErrs <- err
+	}
+
+	// One waiter is already blocked when the flow is canceled and the other one comes later.
+	go wait(context.Background())
+	cancel()
+	if _, err := flow.Wait(ctx, http.DefaultClient, "https://github.com/access_token", WaitOptions{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait() error = %v, want %v", err, context.Canceled)
+	}
+	go wait(context.Background())
+
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-waitErrs:
+			if !errors.Is(err, errServerStopped) {
+				t.Errorf("Wait() error = %v, want %v", err, errServerStopped)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Wait() is still blocked after the flow was canceled")
+		}
+	}
+}
+
+func TestFlow_Wait_cancelClosesConnections(t *testing.T) {
+	flow, err := InitFlow()
+	if err != nil {
+		t.Fatalf("InitFlow() error: %v", err)
+	}
+	flow.server.CallbackPath = "/callback"
+	go func() { _ = flow.StartServer(nil) }()
+
+	conn, err := net.Dial("tcp4", flow.server.listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial() error: %v", err)
+	}
+	defer conn.Close()
+
+	// The response shows that the server has accepted the connection, which is then kept alive.
+	reader := bufio.NewReader(conn)
+	if _, err := io.WriteString(conn, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse() error: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = flow.Wait(ctx, http.DefaultClient, "https://github.com/access_token", WaitOptions{})
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = reader.ReadByte()
+	var netErr net.Error
+	if err == nil || errors.As(err, &netErr) && netErr.Timeout() {
+		t.Errorf("the connection is still open after Wait() returned: %v", err)
 	}
 }
