@@ -103,10 +103,13 @@ type WaitOptions struct {
 	ClientSecret string
 }
 
-// Wait blocks until the browser flow has completed and returns the access token.
+// Wait blocks until the browser flow has completed and returns the access token. If ctx ends first, the
+// localhost server is stopped and the context error is returned.
 func (flow *Flow) Wait(ctx context.Context, c httpClient, tokenURL string, opts WaitOptions) (*api.AccessToken, error) {
 	code, err := flow.server.WaitForCode(ctx)
 	if err != nil {
+		// No redirect was received, so the server did not close itself.
+		_ = flow.server.Close()
 		return nil, err
 	}
 	if code.State != flow.state {

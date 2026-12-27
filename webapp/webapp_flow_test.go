@@ -3,11 +3,13 @@ package webapp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestFlow_BrowserURL(t *testing.T) {
@@ -169,5 +171,36 @@ func TestFlow_AccessToken(t *testing.T) {
 
 	if token.Token != "ATOKEN" {
 		t.Errorf("Token = %q", token.Token)
+	}
+}
+
+func TestFlow_Wait_contextCanceled(t *testing.T) {
+	flow, err := InitFlow()
+	if err != nil {
+		t.Fatalf("InitFlow() error: %v", err)
+	}
+
+	serverDone := make(chan struct{})
+	go func() {
+		_ = flow.StartServer(nil)
+		close(serverDone)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	token, err := flow.Wait(ctx, http.DefaultClient, "https://github.com/access_token", WaitOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait() error = %v, want %v", err, context.Canceled)
+	}
+	if token != nil {
+		t.Errorf("Wait() = %v, want nil", token)
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		_ = flow.server.Close()
+		t.Fatal("the server is still running after Wait() returned")
 	}
 }
