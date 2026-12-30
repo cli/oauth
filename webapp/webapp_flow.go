@@ -5,6 +5,7 @@ package webapp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,12 +30,19 @@ type Flow struct {
 
 // InitFlow creates a new Flow instance by detecting a locally available port number.
 func InitFlow() (*Flow, error) {
-	server, err := bindLocalServer()
+	return initFlow(bindLocalServer)
+}
+
+func initFlow(bind func() (*localServer, error)) (*Flow, error) {
+	state, err := randomString(20)
 	if err != nil {
 		return nil, err
 	}
 
-	state, _ := randomString(20)
+	server, err := bind()
+	if err != nil {
+		return nil, err
+	}
 
 	return &Flow{
 		server: server,
@@ -109,7 +117,7 @@ func (flow *Flow) Wait(ctx context.Context, c httpClient, tokenURL string, opts 
 	if err != nil {
 		return nil, err
 	}
-	if code.State != flow.state {
+	if flow.state == "" || subtle.ConstantTimeCompare([]byte(code.State), []byte(flow.state)) != 1 {
 		return nil, errors.New("state mismatch")
 	}
 
@@ -129,7 +137,7 @@ func (flow *Flow) Wait(ctx context.Context, c httpClient, tokenURL string, opts 
 
 func randomString(length int) (string, error) {
 	b := make([]byte, length/2)
-	_, err := rand.Read(b)
+	_, err := io.ReadFull(rand.Reader, b)
 	if err != nil {
 		return "", err
 	}
