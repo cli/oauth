@@ -3,6 +3,8 @@ package webapp
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -169,5 +171,184 @@ func TestFlow_AccessToken(t *testing.T) {
 
 	if token.Token != "ATOKEN" {
 		t.Errorf("Token = %q", token.Token)
+	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (r errReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestInitFlow(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		flow, err := InitFlow()
+		if err != nil {
+			t.Fatalf("InitFlow() unexpected error: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = flow.server.Close()
+		})
+
+		if len(flow.state) != 20 {
+			t.Errorf("len(flow.state) = %d, want 20", len(flow.state))
+		}
+		if flow.server.Port() <= 0 {
+			t.Errorf("flow.server.Port() = %d, want > 0", flow.server.Port())
+		}
+	})
+
+	t.Run("random reader error", func(t *testing.T) {
+		origReader := rand.Reader
+		t.Cleanup(func() {
+			rand.Reader = origReader
+		})
+
+		rngErr := errors.New("entropy unavailable")
+		rand.Reader = errReader{err: rngErr}
+
+		flow, err := InitFlow()
+		if flow != nil && flow.server != nil {
+			t.Cleanup(func() {
+				_ = flow.server.Close()
+			})
+		}
+
+		if !errors.Is(err, rngErr) {
+			t.Errorf("InitFlow() error = %v, want %v", err, rngErr)
+		}
+		if flow != nil {
+			t.Errorf("InitFlow() flow = %+v, want nil", flow)
+		}
+	})
+
+	t.Run("random reader error does not bind local server", func(t *testing.T) {
+		origReader := rand.Reader
+		t.Cleanup(func() {
+			rand.Reader = origReader
+		})
+
+		rngErr := errors.New("entropy unavailable")
+		rand.Reader = errReader{err: rngErr}
+
+		bindCalled := false
+		flow, err := initFlow(func() (*localServer, error) {
+			bindCalled = true
+			return bindLocalServer()
+		})
+		if flow != nil && flow.server != nil {
+			t.Cleanup(func() {
+				_ = flow.server.Close()
+			})
+		}
+
+		if !errors.Is(err, rngErr) {
+			t.Errorf("initFlow() error = %v, want %v", err, rngErr)
+		}
+		if flow != nil {
+			t.Errorf("initFlow() flow = %+v, want nil", flow)
+		}
+		if bindCalled {
+			t.Error("expected local server not to be bound when state generation fails")
+		}
+	})
+}
+
+func TestFlow_Wait(t *testing.T) {
+	tests := []struct {
+		name          string
+		flowState     string
+		callbackState string
+		wantToken     string
+		wantErr       string
+		wantPosts     int
+	}{
+		{
+			name:          "rejects empty flow state and empty callback state",
+			flowState:     "",
+			callbackState: "",
+			wantErr:       "state mismatch",
+			wantPosts:     0,
+		},
+		{
+			name:          "rejects mismatched state",
+			flowState:     "expected-state",
+			callbackState: "wrong-state",
+			wantErr:       "state mismatch",
+			wantPosts:     0,
+		},
+		{
+			name:          "rejects empty callback state when flow state is non-empty",
+			flowState:     "expected-state",
+			callbackState: "",
+			wantErr:       "state mismatch",
+			wantPosts:     0,
+		},
+		{
+			name:          "accepts matching non-empty state",
+			flowState:     "expected-state",
+			callbackState: "expected-state",
+			wantToken:     "ATOKEN",
+			wantPosts:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &localServer{
+				listener: &fakeListener{
+					addr: &net.TCPAddr{Port: 12345},
+				},
+				resultChan: make(chan CodeResponse, 1),
+			}
+
+			flow := Flow{
+				server:   server,
+				clientID: "CLIENT-ID",
+				state:    tt.flowState,
+			}
+
+			client := &apiClient{
+				stubs: []apiStub{
+					{
+						body:        "access_token=ATOKEN&token_type=bearer&scope=repo+gist",
+						status:      200,
+						contentType: "application/x-www-form-urlencoded; charset=utf-8",
+					},
+				},
+			}
+
+			server.resultChan <- CodeResponse{
+				Code:  "FORGED-CODE",
+				State: tt.callbackState,
+			}
+
+			token, err := flow.Wait(context.Background(), client, "https://github.com/access_token", WaitOptions{ClientSecret: "OAUTH-SEKRIT"})
+
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Wait() error = nil, want %q (got token=%+v)", tt.wantErr, token)
+				}
+				if err.Error() != tt.wantErr {
+					t.Errorf("Wait() error = %q, want %q", err.Error(), tt.wantErr)
+				}
+				if token != nil {
+					t.Errorf("Wait() token = %+v, want nil", token)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Wait() unexpected error: %v", err)
+				}
+				if token == nil || token.Token != tt.wantToken {
+					t.Errorf("Wait() token = %+v, want %q", token, tt.wantToken)
+				}
+			}
+
+			if len(client.calls) != tt.wantPosts {
+				t.Errorf("HTTP POST count = %d, want %d", len(client.calls), tt.wantPosts)
+			}
+		})
 	}
 }
